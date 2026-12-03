@@ -2228,7 +2228,7 @@ if __name__ == "__main__":
 		COUNT_TRIAL = 50 
 		if corrupt_type == 'traversal_alg':
 			INSTRUCTION_PROMPT="### Given a list of facts and rules, solve the following logical reasoning problem using a traversal algorithm (e.g., BFS or DFS), following the few-shot demonstrations."
-			COUNT_TRIAL = 500
+			COUNT_TRIAL = 100
 
 		generate_cc_pair_for_cma(corrupt_type=corrupt_type, output_folder=data_out_folder, COUNT_TRIAL=COUNT_TRIAL)
 		generate_cc_pair_for_cma_at_previous_tok(corrupt_type=corrupt_type, output_folder=data_out_folder)
@@ -2256,11 +2256,11 @@ if __name__ == "__main__":
 				path_old_data = file_name,
 				sub_folder_out='/../cotv1')
 			
-			# count_err += validate_change_format(
-			# 	STEP_TMPL = "The knowledge base currently contains {kb_snapshot_braced}. Since {premise_word} {premises} have been established, applying {rule} infers {derived}.",
-			# 	FINAL_TMPL = "From the completed knowledge base {kb_snapshot_braced}, we infer that {question} has truth value {answer}.",
-			# 	path_old_data = file_name,
-			# 	sub_folder_out='/../cotv2') 
+			count_err += validate_change_format(
+				STEP_TMPL = "The knowledge base currently contains {kb_snapshot_braced}. Since {premise_word} {premises} have been established, applying {rule} infers {derived}.",
+				FINAL_TMPL = "From the completed knowledge base {kb_snapshot_braced}, we infer that {question} has truth value {answer}.",
+				path_old_data = file_name,
+				sub_folder_out='/../cotv2') 
 		print(corrupt_type, "count_err=", count_err)
 		
 	print(count_err)

@@ -10,7 +10,7 @@ import torch
 import matplotlib.pyplot as plt
 import pandas as pd
 import seaborn as sns
-from circuit_utils import is_weak_corrupted_pair, rerank_first_eval, reshape_indirect_mt_logits
+from circuit_utils import compute_activation_mt_for_logical_reasoning_all_pos, is_weak_corrupted_pair, rerank_first_eval, reshape_indirect_mt_logits
 import glob
 
 from circuit_utils import check_recently_modified_file, compute_activation_mt_for_logical_reasoning, compute_activation_mt_with_emitter_patched_heads, \
@@ -429,20 +429,6 @@ def dump_cma_path_patching_mt(args):
 	model_config = MODEL_CONFIG
 	
 
-	# compute compute_activation_mt for corrupt prompt 
-	corrupt_activations = compute_activation_mt_for_logical_reasoning(
-		model, tokenizer, MODEL_CONFIG, data_ouput_id_folder+"/corrupt/",  
-		data_prompt_path=data_prompt_path, 
-		prompt_type="corrupt",
-		cached=not args.no_cached_activation
-		)
-	 
-	# clean_activations = compute_activation_mt_for_logical_reasoning(
-	# 	model, tokenizer, MODEL_CONFIG, data_ouput_id_folder+"/clean/",  
-	# 	data_prompt_path=data_prompt_path, 
-	# 	prompt_type="clean",
-	# 	cached=not args.no_cached_activation
-	# 	)
 	
 	roles = args.head_roles_filter.split(",")
 	if args.head_roles_by == 'prob':
@@ -469,11 +455,30 @@ def dump_cma_path_patching_mt(args):
 				continue
 			inspectted_pair_heads[top_heads[head_i_idx]].append(top_heads[head_j_idx])
 
+	clean_activations = None
+	if args.frozen_itermediate_heads:
+		clean_activations = compute_activation_mt_for_logical_reasoning_all_pos(
+			model, tokenizer, MODEL_CONFIG, data_ouput_id_folder+"/clean/",  
+			data_prompt_path=data_prompt_path, 
+			prompt_type="clean",
+			cached=not args.no_cached_activation
+			)
+		
+	# compute compute_activation_mt for corrupt prompt 
+	corrupt_activations = compute_activation_mt_for_logical_reasoning(
+		model, tokenizer, MODEL_CONFIG, data_ouput_id_folder+"/corrupt/",  
+		data_prompt_path=data_prompt_path, 
+		prompt_type="corrupt",
+		cached=not args.no_cached_activation
+		)
+
+		
 	# compute path C, save activation with emitter heads  
 	emitter_influencing_activations = compute_activation_mt_with_emitter_patched_heads(model, tokenizer, MODEL_CONFIG, corrupt_activations, 
 														data_ouput_id_folder+"/emitter-corrupt-to-clean/", data_prompt_path, 
 														"clean",
 														inspectted_pair_heads,
+														frozen_activations=clean_activations,
 														args=args)
 
 	indirect_effect = compute_path_patching_score_for_logical_reasoning(

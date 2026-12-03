@@ -259,6 +259,108 @@ def replace_activation_w_avg(layer_head_token_pairs, activations, model, model_c
 
 	return rep_act
   
+def replace_activation_w_two_activations(layer_head_token_pairs, activations, frozen_activations,  model, model_config, idx_map, batched_input=False, last_token_only=False):
+	"""
+	An intervention function for replacing activations with a computed average value.
+	This function replaces the output of one (or several) attention head(s) with a pre-computed average value 
+	(usually taken from another set of runs with a particular property).
+	The batched_input flag is used for systematic interventions where we are sweeping over all attention heads for a given (layer,token)
+	The last_token_only flag is used for interventions where we only intervene on the last token (such as zero-shot or concept-naming)
+
+	Parameters:
+	layer_head_token_pairs: list of tuple triplets each containing a layer index, head index, and token index [(L,H,T), ...]
+	activations: torch tensor of the   activations (across ICL prompts) for each attention head of the model.
+	model: huggingface model
+	model_config: contains model config information (n layers, n heads, etc.)
+	idx_map: dict mapping prompt label indices to ground truth label indices
+	batched_input: whether or not to batch the intervention across all heads
+	last_token_only: whether our intervention is only at the last token
+
+	Returns: 
+	rep_act: A function that specifies how to replace activations with an average when given a hooked pytorch module.
+	"""
+	if not batched_input:
+		edit_layers = set([x[0] for x in layer_head_token_pairs])
+	else:
+		edit_layers = set()
+		for layer_head in layer_head_token_pairs:
+			edit_layers = set([x[0] for x in layer_head]).union(edit_layers)
+
+
+
+	def rep_act(output, layer_name, inputs):
+		current_layer = int(layer_name.split('.')[2])
+		new_output = output
+
+		# if current_layer in edit_layers:	
+		if isinstance(inputs, tuple):
+			inputs = inputs[0]
+
+		
+		# Determine shapes for intervention
+		original_shape = inputs.shape
+		new_shape = inputs.size()[:-1] + (model_config['n_heads'], model_config['head_dim']) # split by head: + (n_attn_heads, hidden_size/n_attn_heads)
+		inputs = inputs.view(*new_shape) # inputs shape: (batch_size , tokens (n), heads, hidden_dim)
+		
+		# Perform Intervention:
+		if batched_input:
+		# Patch activations from avg activations into baseline sentences (i.e. n_head baseline sentences being modified in this case)
+			inputs = inputs.clone()
+			for i_batch, _ in enumerate(idx_map):
+				for (layer, head_n, token_n) in layer_head_token_pairs[i_batch]:
+					if layer == current_layer:
+						inputs[i_batch, token_n, head_n] = activations[i_batch][layer, head_n, idx_map[i_batch][token_n]]
+					
+			if current_layer not in edit_layers:
+				# process frozen layer 
+				inputs[i_batch, :, :] = frozen_activations[i_batch][current_layer].view(-1, model_config['n_heads'], model_config['head_dim']) 
+
+		elif last_token_only:
+		# Patch activations only at the last token for interventions like
+			for (layer,head_n,token_n) in layer_head_token_pairs:
+				if layer == current_layer:
+					inputs[-1,-1,head_n] = activations[layer,head_n,idx_map[token_n]]
+		else:
+		# Patch activations into baseline sentence found at index, -1 of the batch (targeted & multi-token patching)
+			for (layer, head_n, token_n) in layer_head_token_pairs:
+				if layer == current_layer:
+					inputs[-1, token_n, head_n] = activations[layer,head_n,idx_map[token_n]]
+		
+		inputs = inputs.view(*original_shape)
+		proj_module = get_module(model, layer_name)
+		out_proj = proj_module.weight
+
+		if 'gpt2-xl' in model_config['name_or_path']: # GPT2-XL uses Conv1D (not nn.Linear) & has a bias term, GPTJ does not
+			out_proj_bias = proj_module.bias
+			new_output = torch.addmm(out_proj_bias, inputs.squeeze(), out_proj)
+			
+		elif 'gpt-j' in model_config['name_or_path'] or 'gemma' in model_config['name_or_path']:
+			new_output = torch.matmul(inputs, out_proj.T)
+
+		elif 'gpt-neox' in model_config['name_or_path'] or 'pythia' in model_config['name_or_path']:
+			out_proj_bias = proj_module.bias
+			new_output = torch.addmm(out_proj_bias, inputs.squeeze(), out_proj.T)
+		
+		elif 'llama' in model_config['name_or_path']:
+			if '70b' in model_config['name_or_path']:
+				# need to dequantize weights
+				out_proj_dequant = bnb.functional.dequantize_4bit(out_proj.data, out_proj.quant_state)
+				new_output = torch.matmul(inputs, out_proj_dequant.T)
+			else:
+				new_output = torch.matmul(inputs, out_proj.T)
+		
+		elif 'olmo' in model_config['name_or_path'].lower():
+			new_output = torch.matmul(inputs, out_proj.T)
+		elif 'qwen' in model_config['name_or_path'].lower() or 'phi' in model_config['name_or_path'].lower():
+			new_output = torch.matmul(inputs, out_proj.T)
+
+
+		return new_output
+		# else:
+		# return output
+
+	return rep_act
+  
 def mapping_name(official_name):
 	mapping_dict = {
 		# 'premise_selection': 'source_infer_token',
@@ -1713,11 +1815,71 @@ def compute_activation_mt_for_logical_reasoning (model, tokenizer, MODEL_CONFIG,
 	
 	return activation_storage
  
+def compute_activation_mt_for_logical_reasoning_all_pos (model, tokenizer, MODEL_CONFIG, data_folder, data_prompt_path, prompt_type='clean',cached=True, _batch_size=4):
+	MAX_NUM_CACHED_TOK = 100
+	# PATH_DATA_ACTIVATION = f'{data_folder}/mean_activations.pt'
+	# PATH_DATA_PROMPT_ACTIVATION = f"{data_folder}/data_activation.pkl" 
+	PATH_DATA_ACTIVATION = f'{data_folder}/{prompt_type}_activations.pt'
+	PATH_DATA_PROMPT_ACTIVATION = f"{data_folder}/{prompt_type}_data_activation.pkl" 
+	if cached and os.path.exists(PATH_DATA_ACTIVATION):
+		activation_storage = torch.load(PATH_DATA_ACTIVATION)
+		data = pickle.load(open(PATH_DATA_PROMPT_ACTIVATION, 'rb'))
+	else:
+		os.makedirs(data_folder, exist_ok=True)
+
+		# Get sentence and token labels 
+		data_shuffle = json.load(open(data_prompt_path))
+		N_TRIALS = len(data_shuffle) 
+
+		N_TRIALS = len(data_shuffle)
+		data = []
+		for eee in data_shuffle:
+			clean_prompt_string = eee['clean-corrupt-pair'][prompt_type]
+			end_clean_prompt_pos = eee['clean-corrupt-pair']['key_token_positions']['logit_diff_spans'][-1][-1] # take the first token of checking logits point 
+			clean_prompt_string = clean_prompt_string[:end_clean_prompt_pos].strip()
+			data.append(clean_prompt_string)
+		pickle.dump(data, open(PATH_DATA_PROMPT_ACTIVATION, "wb"))
+		activation_storage = []
+		 
+		 
+		for sample_idx in tqdm(range(0, N_TRIALS, _batch_size)):
+			if prompt_type == 'clean':
+				clean_prompt_key='clean'
+				corrupt_prompt_key='corrupt'
+			elif prompt_type == 'corrupt': 
+				clean_prompt_key='corrupt' 
+				corrupt_prompt_key='clean'
+
+			clean_inputs, corrupt_inputs, full_clean_prompt_string_arr, full_corrupt_prompt_string_arr, \
+				token_id_of_interest_arr, corrupt_token_id_of_interest_arr, idx_token_patching_map_arr, token_patching_positions_arr = \
+			load_data_pair_clean_corrupt(data_shuffle[sample_idx: sample_idx+_batch_size], tokenizer, model.device, 
+								 clean_prompt_key=clean_prompt_key, corrupt_prompt_key=corrupt_prompt_key )
+
+			# recomputed the real value of batch size 
+			batch_size = clean_inputs.input_ids.shape[0]
+			# Access Activations 
+			with torch.no_grad():
+				with TraceDict(model, layers=MODEL_CONFIG['attn_hook_names'], retain_input=True, retain_output=False) as activations_td:				
+					model(**clean_inputs) # batch_size x n_tokens x vocab_size, only want last token prediction
+
+			activation_storage_one_batch = [activations_td[layer].input.detach().cpu().clone()  for layer in MODEL_CONFIG['attn_hook_names']] 
+			activation_storage_one_batch = torch.stack(activation_storage_one_batch) # layer x batch x seq x (head * dim) 
+			for i in range(batch_size):
+				activation_storage.append(activation_storage_one_batch[:, i, :, :]) # batch x layer x seq[~] x (head * dim) 
+
+			gc.collect()
+			torch.cuda.empty_cache() 
+		if cached:
+			torch.save(activation_storage, PATH_DATA_ACTIVATION)
+	
+	return activation_storage
+ 
 def compute_activation_mt_with_emitter_patched_heads(model, tokenizer, MODEL_CONFIG, patched_activations, 
 													  data_folder, data_prompt_path, 
 													  patching_prompt_type,
 													  inspectted_pair_heads,
-													  args):
+													  args,
+													  frozen_activations=None):
 	activation_storage = {}
 	data_shuffle = None
 	PATH_DATA_ACTIVATION = f'{data_folder}/mean_activations.pt'
@@ -1749,8 +1911,9 @@ def compute_activation_mt_with_emitter_patched_heads(model, tokenizer, MODEL_CON
 			for (src_layer, src_head), list_target_heads in inspectted_pair_heads.items():
 				 
 				# => positions do cached activations  (target heads)
-				head_hook_layer = [MODEL_CONFIG['attn_hook_names'][src_layer]] + \
-					[MODEL_CONFIG['attn_hook_names'][tgt_layer] for (tgt_layer, _) in list_target_heads]
+				head_hook_layer = [MODEL_CONFIG['attn_hook_names'][l]for l in range(MODEL_CONFIG['n_layers'])]
+					# [MODEL_CONFIG['attn_hook_names'][src_layer]] + \
+					# [MODEL_CONFIG['attn_hook_names'][tgt_layer] for (tgt_layer, _) in list_target_heads]
 
 				# prepare for batch inference 
 				# => positions do activation patching (source heads)
@@ -1759,12 +1922,21 @@ def compute_activation_mt_with_emitter_patched_heads(model, tokenizer, MODEL_CON
 					intervention_locations = [(src_layer, src_head, token_n) for token_n in _token_patching_positions]
 					intervention_locations_arr.append(intervention_locations)
 
-				intervention_fn = replace_activation_w_avg(layer_head_token_pairs=intervention_locations_arr, 
-											   activations=patched_activations[idx_exp:idx_exp+batch_size], 
-												model=model, model_config=MODEL_CONFIG,
-												batched_input=True, 
-												idx_map=idx_token_patching_map_arr, 
-												last_token_only=False)
+				if args.frozen_itermediate_heads:
+					intervention_fn = replace_activation_w_two_activations(layer_head_token_pairs=intervention_locations_arr, 
+												activations=patched_activations[idx_exp:idx_exp+batch_size], 
+												frozen_activations=frozen_activations[idx_exp:idx_exp+batch_size], 
+													model=model, model_config=MODEL_CONFIG,
+													batched_input=True, 
+													idx_map=idx_token_patching_map_arr, 
+													last_token_only=False)
+				else:
+					intervention_fn = replace_activation_w_avg(layer_head_token_pairs=intervention_locations_arr, 
+												activations=patched_activations[idx_exp:idx_exp+batch_size], 
+													model=model, model_config=MODEL_CONFIG,
+													batched_input=True, 
+													idx_map=idx_token_patching_map_arr, 
+													last_token_only=False)
 
 				# Access Activations 
 				with torch.no_grad():
@@ -2535,46 +2707,7 @@ def viz_circuit(model_name, top_k, top_k_circuit, circuit_roles, ax, activation_
 									   path_activation_folder=activation_patching_folder,
 									   file_pattern=ap_file_pattern) 
 	selected_color_heads = [(e[0], e[1]) for e in color_heads]
-	
-
-	# ============================
-	# ============================
-	# pop unlink edges
-	# ============================
-	count_pop = 0
-	clear_circuit = {}
-	clear_circuit = copy.deepcopy(circuit)
-	for r in clear_circuit.keys():
-		top_head_emmit = list(circuit[r].keys()) + []
-		top_head_rec = []
-		for emmit_head in clear_circuit[r]:
-			top_head_rec.extend(list(circuit[r][emmit_head].keys()))
-		top_head_rec = list(set(top_head_rec))
-		for e in top_head_emmit:
-			l,h = int(e.split("-")[0]), int(e.split("-")[1])
-			if (l,h) not in selected_color_heads:
-				count_pop +=1
-				circuit[r].pop(e)
-
-			for rec in clear_circuit[r][e]:
-				rec_l,rec_h = int(rec.split("-")[0]), int(rec.split("-")[1])
-				if (rec_l, rec_h) not in selected_color_heads:
-					count_pop +=1
-					if e in circuit[r] :
-						circuit[r][e].pop(rec)
-	print("count_pop =", count_pop)
-	clear_circuit = {}
-	print(circuit)
-
-	# ============================
-
-
-	# print(f"{indirect_folder}/indirect_effect_top_heads_viz.pdf")
-	# print(f"{indirect_folder}/logical-reasoning-CMA-patching-heads.pdf")
-	# print(f'{indirect_folder}/head_role_by_ap.json')
-	# viz_heatmap_head_effectV2(synonym_indirect_effect, indirect_folder, 'logical-reasoning-CMA-patching-heads', cells_to_highlight=color_heads)
-
-
+ 
 	def custom_role_to_shape(role):
 		if 'causal' in role.lower() or 'read' in role.lower():
 			return "o"
